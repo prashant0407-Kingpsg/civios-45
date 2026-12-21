@@ -1,0 +1,6 @@
+{
+  "name": "CivicOS",
+  "description": "Smart Governance Platform for transparent project monitoring, digital public services, multilingual AI assistance, and predictive civic data intelligence.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

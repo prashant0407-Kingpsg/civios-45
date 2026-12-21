@@ -1,0 +1,71 @@
+@import "tailwindcss";
+@import "leaflet/dist/leaflet.css";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+  --color-civic: #103F60;
+  --color-civic-dark: #0A2A41;
+  --color-civic-deep: #0B192C;
+  --color-civic-accent: #1B6CA8;
+  --color-civic-emerald: #10B981;
+  --color-civic-canvas: #F4F6F9;
+}
+
+:root {
+  font-family: var(--font-sans);
+  color: #0f172a;
+  background-color: #f4f6f9;
+}
+
+h1, h2, h3, h4, .font-display {
+  font-family: var(--font-display);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Leaflet map marker container cleanup */
+.leaflet-container {
+  font-family: var(--font-sans);
+  z-index: 1;
+}
+
+.civic-map-pin {
+  background: transparent;
+  border: none;
+}
+
+/* Subtle scrollbar for chat & drawers */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+/* Focus ring accessibility */
+:focus-visible {
+  outline: 2px solid #103F60;
+  outline-offset: 2px;
+}
+
+/* Smooth print report styling */
+@media print {
+  header, footer, .no-print {
+    display: none !important;
+  }
+}
