@@ -66,7 +66,8 @@ type SpeechRecognitionLike = {
 function renderSafeFormattedText(content: string) {
   const lines = content.split('\n');
   return lines.map((line, i) => {
-    const parts = line.split(/(\*\*[^*]+\*\*)/g);
+    const bullet = /^\s*[-*] /;
+    const parts = line.replace(bullet, '').split(/(\*\*[^*]+\*\*)/g);
     const rendered = parts.map((part, pi) => {
       if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
         return (
@@ -78,7 +79,7 @@ function renderSafeFormattedText(content: string) {
       return <span key={pi}>{part}</span>;
     });
 
-    if (line.trim().startsWith('- ') || line.trim().startsWith('* ')) {
+    if (bullet.test(line)) {
       return (
         <div key={i} className="ml-2 flex items-start gap-2">
           <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-current opacity-60" />
@@ -132,10 +133,13 @@ export function AssistantPage() {
   const [confirmedDraftIds, setConfirmedDraftIds] = useState<Record<number, string>>({});
   const [confirmingMsgId, setConfirmingMsgId] = useState<number | null>(null);
 
-  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const chatCardRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    // Scroll only the message list, never the whole page
+    const list = chatScrollRef.current;
+    list?.scrollTo({ top: list.scrollHeight, behavior: 'smooth' });
   }, [messages, sending]);
 
   useEffect(() => {
@@ -243,6 +247,7 @@ export function AssistantPage() {
         assistantMessage: ChatMessage;
       }>('/api/ai/chat', {
         method: 'POST',
+        signal: AbortSignal.timeout(45_000),
         body: JSON.stringify({
           conversationId,
           message: trimmed,
@@ -260,7 +265,13 @@ export function AssistantPage() {
     } catch (err) {
       setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
       setInput(trimmed);
-      setError(err instanceof Error ? err.message : 'Unable to get a response from CivicOS AI Assistant.');
+      setError(
+        err instanceof Error && err.name === 'TimeoutError'
+          ? 'The assistant took too long to respond. Please try again.'
+          : err instanceof Error
+            ? err.message
+            : 'Unable to get a response from CivicOS AI Assistant.'
+      );
     } finally {
       setSending(false);
     }
@@ -423,7 +434,10 @@ export function AssistantPage() {
       <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           {/* Chat Window */}
-          <div className="flex flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm lg:col-span-8 min-h-[600px]">
+          <div
+            ref={chatCardRef}
+            className="flex h-[calc(100dvh-6rem)] max-h-[720px] min-h-[480px] min-w-0 scroll-mt-20 flex-col self-start overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm lg:col-span-8"
+          >
             {/* Chat Header */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4">
               <div className="flex items-center gap-3">
@@ -502,7 +516,7 @@ export function AssistantPage() {
             )}
 
             {/* Chat Messages */}
-            <div className="flex-1 space-y-5 overflow-y-auto px-5 py-6">
+            <div ref={chatScrollRef} className="min-h-0 flex-1 space-y-5 overflow-y-auto px-3 py-6 sm:px-5">
               {messages.map((msg) => {
                 const isUser = msg.role === 'user';
                 const draft = msg.pendingAction;
@@ -515,7 +529,7 @@ export function AssistantPage() {
                       </div>
                     )}
 
-                    <div className={`max-w-[82%] space-y-2 ${isUser ? 'items-end' : 'items-start'}`}>
+                    <div className={`min-w-0 max-w-[82%] break-words space-y-2 ${isUser ? 'items-end' : 'items-start'}`}>
                       <div
                         className={`rounded-2xl px-4 py-3 text-sm ${
                           isUser
@@ -615,7 +629,6 @@ export function AssistantPage() {
                 </div>
               )}
 
-              <div ref={chatEndRef} />
             </div>
 
             {error && (
@@ -659,16 +672,19 @@ export function AssistantPage() {
           </div>
 
           {/* Right Sidebar */}
-          <div className="space-y-6 lg:col-span-4">
+          <div className="min-w-0 space-y-6 lg:col-span-4">
             <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
               <h2 className="mb-4 font-display text-lg font-bold text-slate-900">Quick Actions</h2>
-              <div className="space-y-2.5">
+              <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-1">
                 {QUICK_ACTIONS.map((action) => (
                   <button
                     key={action.label}
                     type="button"
                     disabled={sending}
-                    onClick={() => sendPrompt(action.prompt)}
+                    onClick={() => {
+                      chatCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                      sendPrompt(action.prompt);
+                    }}
                     className="w-full rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-left text-sm font-semibold text-slate-800 hover:border-[#103F60]/40 hover:bg-slate-50 disabled:opacity-60 transition-colors"
                   >
                     {action.label}

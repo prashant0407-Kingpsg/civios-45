@@ -15,7 +15,13 @@ import {
   verifyPassword,
   type AuthenticatedRequest,
 } from './server/auth.ts';
-import { generatePredictiveInsightsFromDB, runCivicAssistant } from './server/gemini.ts';
+import {
+  AssistantError,
+  generatePredictiveInsightsFromDB,
+  getGroqModel,
+  isGroqConfigured,
+  runCivicAssistant,
+} from './server/groq.ts';
 
 initDatabase();
 
@@ -874,8 +880,7 @@ app.patch('/api/complaints/:id', requireAuth, requireRole('admin', 'officer'), (
 // ============================================================
 
 app.get('/api/ai/status', (_req, res) => {
-  const configured = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
-  res.json({ online: configured, model: 'gemini-helium' });
+  res.json({ online: isGroqConfigured(), model: getGroqModel() });
 });
 
 app.get('/api/ai/conversations', optionalAuth, (req: AuthenticatedRequest, res) => {
@@ -975,6 +980,7 @@ app.post('/api/ai/chat', aiLimiter, optionalAuth, async (req: AuthenticatedReque
     conversationId = null;
   }
 
+  const isNewConversation = conversationId === null;
   if (conversationId === null) {
     const title = parsed.data.message.slice(0, 48);
     const created = db
@@ -1040,13 +1046,13 @@ app.post('/api/ai/chat', aiLimiter, optionalAuth, async (req: AuthenticatedReque
       },
     });
   } catch (err) {
-    const errMsg = err instanceof Error ? err.message : 'Unable to reach AI assistant right now.';
-    const status = errMsg.includes('API_KEY') || errMsg.includes('GEMINI_API_KEY') ? 503 : 502;
-    res.status(status).json({
-      error: errMsg.includes('GEMINI_API_KEY')
-        ? 'AI assistant service is not configured yet. Please set GEMINI_API_KEY in Settings > Secrets.'
-        : `AI Assistant error: ${errMsg}`,
-      conversationId,
+    // Do not keep an unanswered turn: the client restores the text for retry
+    db.prepare('DELETE FROM chat_messages WHERE id = ?').run(Number(userMsgRes.lastInsertRowid));
+    if (isNewConversation) db.prepare('DELETE FROM ai_conversations WHERE id = ?').run(conversationId);
+
+    if (!(err instanceof AssistantError)) console.error('[ai/chat]', err);
+    res.status(err instanceof AssistantError ? err.status : 500).json({
+      error: err instanceof AssistantError ? err.message : 'Something went wrong. Please try again.',
     });
   }
 });
@@ -1226,11 +1232,9 @@ app.post('/api/analytics/generate-insights', aiLimiter, async (_req, res) => {
     }
     res.status(201).json({ predictions: created });
   } catch (err) {
-    const errMsg = err instanceof Error ? err.message : 'Unable to generate insights.';
-    res.status(errMsg.includes('GEMINI_API_KEY') ? 503 : 502).json({
-      error: errMsg.includes('GEMINI_API_KEY')
-        ? 'GEMINI_API_KEY is not configured. Please add it in Settings > Secrets to generate AI forecasts.'
-        : `Forecast generation failed: ${errMsg}`,
+    if (!(err instanceof AssistantError)) console.error('[ai/insights]', err);
+    res.status(err instanceof AssistantError ? err.status : 500).json({
+      error: err instanceof AssistantError ? err.message : 'Forecast generation failed. Please try again.',
     });
   }
 });
@@ -1289,6 +1293,12 @@ app.get('/api/health', (_req, res) => {
 
 app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+// JSON errors (bad body, unexpected exceptions) without stack traces
+app.use((err: Error & { status?: number }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  if (!err.status || err.status >= 500) console.error(err);
+  res.status(err.status || 500).json({ error: 'Request could not be processed.' });
 });
 
 // ============================================================

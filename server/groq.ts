@@ -1,19 +1,91 @@
-import { GoogleGenAI } from '@google/genai';
+import { z } from 'zod';
 import { db } from './db.ts';
 import type { AuthUser, PendingAssistantAction, ServiceRecord } from './types.ts';
 
-function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured in server environment secrets.');
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
+const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
+// llama-3.3-70b-versatile was shut down for free/developer tiers on 2026-08-16.
+const DEFAULT_MODEL = 'openai/gpt-oss-120b';
+const CALL_TIMEOUT_MS = 15_000;
+const TOTAL_BUDGET_MS = 30_000;
+
+export function getGroqModel(): string {
+  return process.env.GROQ_MODEL?.trim() || DEFAULT_MODEL;
 }
 
-const CIVIC_TOOLS = [
+export function isGroqConfigured(): boolean {
+  return Boolean(process.env.GROQ_API_KEY?.trim());
+}
+
+/** Error whose message is safe to show to citizens. */
+export class AssistantError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+type ToolCall = { id: string; type: 'function'; function: { name: string; arguments: string } };
+type GroqMessage =
+  | { role: 'system' | 'user'; content: string }
+  | { role: 'assistant'; content: string | null; tool_calls?: ToolCall[] }
+  | { role: 'tool'; tool_call_id: string; content: string };
+
+async function callGroq(
+  body: Record<string, unknown>,
+  deadline: number
+): Promise<{ id: string; content: string | null; toolCalls: ToolCall[] }> {
+  const apiKey = process.env.GROQ_API_KEY?.trim();
+  if (!apiKey) throw new AssistantError('AI assistant is not configured yet. Please try again later.', 503);
+  const model = getGroqModel();
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+
+    let res: Response;
+    let data: any;
+    try {
+      res = await fetch(GROQ_URL, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model,
+          temperature: 0.2,
+          max_completion_tokens: 2000,
+          ...(model.includes('gpt-oss') ? { reasoning_effort: 'low' } : {}),
+          ...body,
+        }),
+        signal: AbortSignal.timeout(Math.min(CALL_TIMEOUT_MS, remaining)),
+      });
+      data = await res.json().catch(() => null);
+    } catch (err) {
+      console.error('[groq] request failed:', err instanceof Error ? err.name : 'unknown');
+      throw new AssistantError('The AI service took too long to respond. Please try again.', 504);
+    }
+
+    if (res.ok) {
+      const message = data?.choices?.[0]?.message;
+      if (!message) throw new AssistantError('The AI service returned an invalid response. Please try again.', 502);
+      return { id: String(data.id ?? ''), content: message.content ?? null, toolCalls: message.tool_calls ?? [] };
+    }
+
+    console.error(`[groq] HTTP ${res.status} model=${model}: ${data?.error?.code ?? ''} ${data?.error?.message ?? ''}`);
+    const retryAfterMs = Number(res.headers.get('retry-after') ?? 1) * 1000;
+    const retryable = res.status === 429 || res.status >= 500;
+    if (attempt === 0 && retryable && retryAfterMs <= 5000 && Date.now() + retryAfterMs < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, retryAfterMs));
+      continue;
+    }
+    if (res.status === 429) {
+      throw new AssistantError('The AI assistant is busy right now. Please wait a minute and try again.', 429);
+    }
+    throw new AssistantError('The AI service is unavailable right now. Please try again later.', 502);
+  }
+  throw new AssistantError('The AI service took too long to respond. Please try again.', 504);
+}
+
+const TOOL_DEFS = [
   {
     type: 'function' as const,
     name: 'list_government_services',
@@ -115,6 +187,8 @@ const CIVIC_TOOLS = [
   },
 ];
 
+const CIVIC_TOOLS = TOOL_DEFS.map(({ type, ...fn }) => ({ type, function: fn }));
+
 function findService(query: string): ServiceRecord | undefined {
   const q = query.trim().toLowerCase();
   const slugGuess = q.replace(/\s+/g, '-');
@@ -191,6 +265,8 @@ function executeToolCall(
       } else if (svc.slug === 'marriage-certificate' && age !== null && age < 18) {
         preliminaryStatus = 'Not eligible';
         caveats.push('Applicants must meet statutory minimum marriage age requirements.');
+      } else if (svc.slug === 'marriage-certificate' && age !== null && age < 21) {
+        caveats.push('The minimum age is 18 for the bride and 21 for the groom.');
       } else if (resides === true) {
         preliminaryStatus = 'Appears eligible pending document verification';
       }
@@ -285,6 +361,45 @@ function executeToolCall(
   }
 }
 
+const TRACKING_CODE = /\bCIV-\d{4}-[0-9A-Z]{4,8}\b/i;
+
+const TRACK_TEXT = {
+  en: { title: 'Application', service: 'Service', status: 'Current status', step: 'Step', officer: 'Assigned to', submitted: 'Submitted', updated: 'Last updated', missing: 'No application was found with tracking code', check: 'Please check the code and try again.' },
+  hi: { title: 'आवेदन', service: 'सेवा', status: 'वर्तमान स्थिति', step: 'चरण', officer: 'ज़िम्मेदार अधिकारी/डेस्क', submitted: 'जमा करने की तारीख', updated: 'अंतिम अपडेट', missing: 'इस ट्रैकिंग कोड से कोई आवेदन नहीं मिला:', check: 'कृपया कोड जाँचकर दोबारा प्रयास करें।' },
+  mr: { title: 'अर्ज', service: 'सेवा', status: 'सध्याची स्थिती', step: 'टप्पा', officer: 'जबाबदार अधिकारी/कक्ष', submitted: 'सादर केल्याची तारीख', updated: 'शेवटचे अद्यतन', missing: 'या ट्रॅकिंग कोडचा कोणताही अर्ज सापडला नाही:', check: 'कृपया कोड तपासून पुन्हा प्रयत्न करा.' },
+};
+
+const STATUS_TEXT: Record<string, { hi: string; mr: string }> = {
+  Submitted: { hi: 'जमा किया गया', mr: 'सादर केले' },
+  'Document Verification': { hi: 'दस्तावेज़ सत्यापन', mr: 'कागदपत्र पडताळणी' },
+  Processing: { hi: 'प्रक्रिया जारी', mr: 'प्रक्रिया सुरू' },
+  Approval: { hi: 'अनुमोदन', mr: 'मंजुरी' },
+  Delivered: { hi: 'वितरित', mr: 'वितरित' },
+  Rejected: { hi: 'अस्वीकृत', mr: 'नामंजूर' },
+};
+
+/** Application statuses are written from the database row, never by the model. */
+function formatTrackingReply(refCode: string, language: string, user: AuthUser | undefined): string {
+  const lang = language === 'hi' || language === 'mr' ? language : 'en';
+  const t = TRACK_TEXT[lang];
+  const result = executeToolCall('track_application_by_code', { ref_code: refCode }, user, () => {}) as {
+    found: boolean;
+    application?: { ref_code: string; status: string; step_index: number; assigned_officer: string; submitted_at: string; updated_at: string; service_name: string };
+  };
+  const app = result.application;
+  if (!app) return `${t.missing} **${refCode.toUpperCase()}**. ${t.check}`;
+  const status = lang === 'en' ? app.status : `${STATUS_TEXT[app.status]?.[lang] ?? app.status} (${app.status})`;
+  return [
+    `**${t.title} ${app.ref_code}**`,
+    `- ${t.service}: ${app.service_name}`,
+    `- ${t.status}: **${status}**`,
+    `- ${t.step}: ${app.step_index}/5`,
+    `- ${t.officer}: ${app.assigned_officer}`,
+    `- ${t.submitted}: ${app.submitted_at.slice(0, 10)}`,
+    `- ${t.updated}: ${app.updated_at.slice(0, 10)}`,
+  ].join('\n');
+}
+
 export async function runCivicAssistant(params: {
   message: string;
   language: string;
@@ -296,7 +411,17 @@ export async function runCivicAssistant(params: {
   toolsUsed: string[];
   pendingAction: PendingAssistantAction | null;
 }> {
-  const ai = getGeminiClient();
+  // A tracking code is answered straight from the database: no AI call, so it
+  // cannot be invented and still works if Groq is down or rate limited.
+  const code = params.message.match(TRACKING_CODE)?.[0];
+  if (code) {
+    return {
+      reply: formatTrackingReply(code, params.language, params.user),
+      interactionId: '',
+      toolsUsed: ['track_application_by_code'],
+      pendingAction: null,
+    };
+  }
 
   const langLabel =
     params.language === 'hi'
@@ -305,88 +430,65 @@ export async function runCivicAssistant(params: {
         ? 'Marathi (मराठी, Devanagari script)'
         : 'English';
 
-  const systemInstruction = `You are the official CivicOS AI Assistant — an intelligent, helpful, multilingual guide to government services, transparency projects, applications, and citizen grievance reporting.
+  const systemInstruction = `You are the CivicOS AI Assistant, a multilingual guide to government services, transparency projects, applications, and citizen grievance reporting.
 
 STRICT RULES:
-1. Always respond in ${langLabel}. Keep answers structured, concise, warm, and easy to read.
-2. NEVER invent application statuses, tracking results, fees, processing times, eligibility decisions, or government policies. Always call your database tools (list_government_services, get_service_details, check_eligibility, track_application_by_code, list_my_applications, get_transparency_projects, prepare_complaint_draft) to fetch verified facts.
-3. If the user asks about a service, call get_service_details so the verified documents and processing timeline are grounded in the database.
-4. If the user wants to file a complaint, ask briefly for missing zone/location/description details OR once enough info is given, call prepare_complaint_draft. Never say the complaint is already submitted — tell them to review and click Confirm & Submit on the confirmation card.
-5. If a citizen asks for their own personal applications and is not signed in, politely direct them to sign in or provide their tracking code (like CIV-2026-1001).
-6. Current user status: ${params.user ? `Signed in as ${params.user.name} (${params.user.role})` : 'Guest citizen (not signed in)'}.`;
+1. Always respond in ${langLabel}. Be concise, warm and easy to read. Use short paragraphs, "- " bullets and **bold** only; no tables or headings.
+2. NEVER invent application statuses, fees, processing times, eligibility decisions, or government policies. Use the tools for these facts. If the database does not have it, say so.
+3. If the user asks about a service (including property tax or bill payment), call get_service_details.
+4. To file a complaint, ask for missing zone/location/description, then call prepare_complaint_draft. Never say it is submitted: the citizen must click Confirm & Submit on the card.
+5. To track an application, ask for the tracking code (like CIV-2026-1001). For personal applications, the citizen must sign in.
+6. Current user: ${params.user ? `signed in as ${params.user.name} (${params.user.role})` : 'guest (not signed in)'}.`;
 
-  // Include compact conversation context so multi-turn memory is strictly scoped to this conversation
-  const recentHistory = params.history
-    .slice(-8)
-    .map((m) => `${m.role === 'user' ? 'Citizen' : 'Assistant'}: ${m.content}`)
-    .join('\n');
+  const messages: GroqMessage[] = [
+    { role: 'system', content: systemInstruction },
+    // Short history keeps requests within Groq token limits
+    ...params.history.slice(-6).map((m): GroqMessage => ({
+      role: m.role === 'user' ? 'user' : 'assistant',
+      content: m.content.slice(0, 1000),
+    })),
+    { role: 'user', content: params.message },
+  ];
 
-  const inputPrompt = recentHistory
-    ? `Recent conversation context:\n${recentHistory}\n\nLatest citizen message:\n${params.message}`
-    : params.message;
-
+  const deadline = Date.now() + TOTAL_BUDGET_MS;
   const toolsUsed: string[] = [];
   let pendingAction: PendingAssistantAction | null = null;
 
-  let interaction = await ai.interactions.create({
-    model: 'gemini-helium',
-    input: inputPrompt,
-    system_instruction: systemInstruction,
-    tools: CIVIC_TOOLS,
-    store: false,
-  });
+  for (let round = 0; round < 4; round++) {
+    const result = await callGroq({ messages, tools: CIVIC_TOOLS, tool_choice: 'auto' }, deadline);
 
-  // Track stateless replay steps for multi-turn tool continuation
-  let replaySteps: unknown[] = [
-    { type: 'user_input', content: [{ type: 'text', text: inputPrompt }] },
-    ...(interaction.steps ?? []),
-  ];
+    if (result.toolCalls.length === 0) {
+      const reply = result.content?.trim();
+      if (!reply) break;
+      return { reply, interactionId: result.id, toolsUsed: Array.from(new Set(toolsUsed)), pendingAction };
+    }
 
-  // Allow up to 3 tool-call rounds
-  for (let round = 0; round < 3; round++) {
-    const functionCalls = (interaction.steps ?? []).filter(
-      (step): step is Extract<typeof step, { type: 'function_call' }> => step.type === 'function_call'
-    );
-    if (functionCalls.length === 0) break;
-
-    const resultSteps = functionCalls.map((call) => {
-      toolsUsed.push(call.name);
-      const args = (call.arguments ?? {}) as Record<string, unknown>;
-      const output = executeToolCall(call.name, args, params.user, (act) => {
+    messages.push({ role: 'assistant', content: result.content, tool_calls: result.toolCalls });
+    for (const call of result.toolCalls) {
+      const name = call.function.name;
+      toolsUsed.push(name);
+      let args: Record<string, unknown> = {};
+      try {
+        args = JSON.parse(call.function.arguments || '{}') ?? {};
+      } catch {
+        // malformed arguments: the tool reports what is missing
+      }
+      if (name === 'track_application_by_code' && args.ref_code) {
+        return {
+          reply: formatTrackingReply(String(args.ref_code).slice(0, 30), params.language, params.user),
+          interactionId: result.id,
+          toolsUsed: Array.from(new Set(toolsUsed)),
+          pendingAction: null,
+        };
+      }
+      const output = executeToolCall(name, args, params.user, (act) => {
         pendingAction = act;
       });
-      return {
-        type: 'function_result' as const,
-        call_id: call.id,
-        name: call.name,
-        result: JSON.stringify(output),
-      };
-    });
-
-    replaySteps = [...replaySteps, ...resultSteps];
-
-    interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      input: replaySteps as Parameters<typeof ai.interactions.create>[0]['input'],
-      system_instruction: systemInstruction,
-      tools: CIVIC_TOOLS,
-      store: false,
-    });
-
-    replaySteps = [...replaySteps, ...(interaction.steps ?? [])];
+      messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(output) });
+    }
   }
 
-  const reply = interaction.output_text?.trim();
-  if (!reply) {
-    throw new Error('The AI assistant returned an empty response. Please try again.');
-  }
-
-  return {
-    reply,
-    interactionId: interaction.id ?? '',
-    toolsUsed: Array.from(new Set(toolsUsed)),
-    pendingAction,
-  };
+  throw new AssistantError('The AI assistant could not complete that answer. Please rephrase and try again.', 502);
 }
 
 export async function generatePredictiveInsightsFromDB(): Promise<
@@ -400,8 +502,6 @@ export async function generatePredictiveInsightsFromDB(): Promise<
     recommendation: string;
   }>
 > {
-  const ai = getGeminiClient();
-
   const zoneCounts = db
     .prepare(`
       SELECT zone, category, COUNT(*) as total,
@@ -429,48 +529,35 @@ ${JSON.stringify(zoneCounts)}
 Delayed / critical public projects:
 ${JSON.stringify(projectRisks)}
 
-Ground every prediction strictly in the zones, categories, and projects listed above.`;
+Ground every prediction strictly in the zones, categories, and projects listed above.
+Return only JSON: {"predictions":[{"title":string,"category":string,"zone":string,"severity":"LOW"|"MEDIUM"|"HIGH"|"CRITICAL","probability_pct":integer 0-100,"timeframe":string,"recommendation":string}]}`;
 
-  const interaction = await ai.interactions.create({
-    model: 'gemini-helium',
-    input: prompt,
-    store: false,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: {
-        type: 'array',
-        items: {
-          type: 'object',
-          properties: {
-            title: { type: 'string' },
-            category: { type: 'string' },
-            zone: { type: 'string' },
-            severity: { type: 'string', enum: ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'] },
-            probability_pct: { type: 'integer' },
-            timeframe: { type: 'string' },
-            recommendation: { type: 'string' },
-          },
-          required: ['title', 'category', 'zone', 'severity', 'probability_pct', 'timeframe', 'recommendation'],
-        },
-      },
-    },
+  const result = await callGroq(
+    { messages: [{ role: 'user', content: prompt }], response_format: { type: 'json_object' } },
+    Date.now() + TOTAL_BUDGET_MS
+  );
+
+  const predictionSchema = z.object({
+    predictions: z
+      .array(
+        z.object({
+          title: z.string().min(1),
+          category: z.string().min(1),
+          zone: z.string().min(1),
+          severity: z.enum(['LOW', 'MEDIUM', 'HIGH', 'CRITICAL']),
+          probability_pct: z.number().int().min(0).max(100),
+          timeframe: z.string().min(1),
+          recommendation: z.string().min(1),
+        })
+      )
+      .min(1),
   });
 
-  const text = interaction.output_text?.trim() || '[]';
-  const parsed = JSON.parse(text) as Array<{
-    title: string;
-    category: string;
-    zone: string;
-    severity: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
-    probability_pct: number;
-    timeframe: string;
-    recommendation: string;
-  }>;
-
-  if (!Array.isArray(parsed) || parsed.length === 0) {
-    throw new Error('Could not generate valid structured insights from database metrics.');
+  try {
+    return predictionSchema.parse(JSON.parse(result.content ?? '')).predictions.slice(0, 3) as Awaited<
+      ReturnType<typeof generatePredictiveInsightsFromDB>
+    >;
+  } catch {
+    throw new AssistantError('Could not generate valid insights. Please try again.', 502);
   }
-
-  return parsed.slice(0, 3);
 }
