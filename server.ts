@@ -17,6 +17,7 @@ import {
 } from './server/auth.ts';
 import {
   AssistantError,
+  checkGroqAccess,
   generatePredictiveInsightsFromDB,
   getGroqModel,
   isGroqConfigured,
@@ -1324,6 +1325,7 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`CivicOS server running at http://localhost:${PORT}`);
+    void checkGroqAccess();
   });
 }
 
