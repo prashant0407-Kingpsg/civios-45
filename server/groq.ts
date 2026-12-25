@@ -25,6 +25,49 @@ export class AssistantError extends Error {
   }
 }
 
+/** Removes anything that looks like a Groq key before it reaches a log. */
+function redact(text: unknown): string {
+  return String(text ?? '').replace(/gsk_[A-Za-z0-9]+/g, 'gsk_[redacted]');
+}
+
+function errorForStatus(status: number): AssistantError {
+  const fail = (text: string, httpStatus = 502) => new AssistantError(`${text} (Groq error ${status})`, httpStatus);
+  if (status === 401) return fail("The AI service rejected the server's API key. The site administrator needs to update GROQ_API_KEY.", 503);
+  if (status === 403) return fail('The AI service denied access. The site administrator needs to check the Groq account and model permissions.', 503);
+  if (status === 404) return fail('The configured AI model was not found. The site administrator needs to check GROQ_MODEL.', 503);
+  if (status === 429) return fail('The AI assistant has reached its usage limit. Please wait a minute and try again.', 429);
+  if (status >= 500) return fail('The AI provider is having a problem. Please try again shortly.');
+  return fail('The AI provider rejected the request.');
+}
+
+/** Logs at startup whether Groq accepts the key and offers the model. */
+export async function checkGroqAccess(): Promise<void> {
+  const apiKey = process.env.GROQ_API_KEY?.trim();
+  if (!apiKey) {
+    console.error('[groq] startup check: GROQ_API_KEY is not set');
+    return;
+  }
+  if (!apiKey.startsWith('gsk_')) {
+    console.error('[groq] startup check: GROQ_API_KEY does not start with "gsk_". Check for quotes or a pasted variable name.');
+  }
+  try {
+    const res = await fetch('https://api.groq.com/openai/v1/models', {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+    });
+    const data: any = await res.json().catch(() => null);
+    if (!res.ok) {
+      console.error(`[groq] startup check: HTTP ${res.status} ${redact(data?.error?.code)} ${redact(data?.error?.message)}`);
+      return;
+    }
+    const model = getGroqModel();
+    const available = data?.data?.some((m: { id: string }) => m.id === model);
+    console.log(`[groq] startup check: key accepted, model ${model} ${available ? 'available' : 'NOT in this account\'s model list'}`);
+  } catch (err) {
+    console.error(`[groq] startup check: could not reach Groq (${err instanceof Error ? err.name : 'unknown'})`);
+  }
+}
+
 type ToolCall = { id: string; type: 'function'; function: { name: string; arguments: string } };
 type GroqMessage =
   | { role: 'system' | 'user'; content: string }
@@ -60,8 +103,13 @@ async function callGroq(
       });
       data = await res.json().catch(() => null);
     } catch (err) {
-      console.error('[groq] request failed:', err instanceof Error ? err.name : 'unknown');
-      throw new AssistantError('The AI service took too long to respond. Please try again.', 504);
+      const name = err instanceof Error ? err.name : 'unknown';
+      const cause = (err as { cause?: { code?: string } })?.cause?.code ?? '';
+      console.error(`[groq] request failed: ${name} ${cause}`);
+      if (name === 'TimeoutError') {
+        throw new AssistantError('The AI service took too long to respond. Please try again.', 504);
+      }
+      throw new AssistantError('The server could not connect to the AI provider. Please try again.', 502);
     }
 
     if (res.ok) {
@@ -70,17 +118,14 @@ async function callGroq(
       return { id: String(data.id ?? ''), content: message.content ?? null, toolCalls: message.tool_calls ?? [] };
     }
 
-    console.error(`[groq] HTTP ${res.status} model=${model}: ${data?.error?.code ?? ''} ${data?.error?.message ?? ''}`);
+    console.error(`[groq] HTTP ${res.status} model=${model}: ${redact(data?.error?.code)} ${redact(data?.error?.message)}`);
     const retryAfterMs = Number(res.headers.get('retry-after') ?? 1) * 1000;
     const retryable = res.status === 429 || res.status >= 500;
     if (attempt === 0 && retryable && retryAfterMs <= 5000 && Date.now() + retryAfterMs < deadline) {
       await new Promise((resolve) => setTimeout(resolve, retryAfterMs));
       continue;
     }
-    if (res.status === 429) {
-      throw new AssistantError('The AI assistant is busy right now. Please wait a minute and try again.', 429);
-    }
-    throw new AssistantError('The AI service is unavailable right now. Please try again later.', 502);
+    throw errorForStatus(res.status);
   }
   throw new AssistantError('The AI service took too long to respond. Please try again.', 504);
 }
